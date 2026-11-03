@@ -1,12 +1,13 @@
 /**
- * Parallel VLSI Wire Routing via MPI
- * Name 1(andrew_id 1), Name 2(andrew_id 2)
+ * Parallel VLSI Wire Routing via OpenMP
+ * Varun Bhat (vbhat2), Pranav Ram (pram)
  */
 
 #ifndef __WIREOPT_H__
 #define __WIREOPT_H__
 
 #include <cstdint>
+#include <omp.h>
 #include <vector>
 
 #define MAX_PTS_PER_WIRE 5
@@ -58,10 +59,17 @@ int start_x, start_y, end_x, end_y, bend1_x, bend1_y, bend2_x, bend2_y, bend3_x,
 bend3_y; but this might not be the most efficient way to define the solution
 space for a wire with <= 3 bends.
 */
+
+struct Point { 
+  int x;
+  int y; 
+};
+
 struct Wire {
   /* Define the data structure for wire here. */
-  int start_x, start_y, end_x, end_y, mid_x, mid_y;
-  bool move_x_start, move_x_end;
+  int start_x, start_y, end_x, end_y;
+  int num_pts;
+  Point pts[MAX_PTS_PER_WIRE];
   validate_wire_t to_validate_format(void) const;
 };
 
