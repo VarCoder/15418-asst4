@@ -47,6 +47,25 @@ inline int num_routes(const Wire &w)
   return dx + dy + 2 * (dx - 1) * (dy - 1);
 }
 
+
+std::vector<int> assign_wires(const std::vector<Wire>& wires,
+                              int pid, int nproc) {
+    std::vector<int> assigned;
+    int k = 0;
+
+    for (int w = 0; w < (int)wires.size(); w++) {
+        if (num_routes(wires[w]) == 1)
+            continue;
+
+        if (k % nproc == pid)
+            assigned.push_back(w);
+
+        k++;
+    }
+
+    return assigned;
+}
+
 void make_route(const Wire &w, int idx, Point *pts, int &n)
 {
   int start_x = w.start_x;
@@ -359,40 +378,100 @@ int main(int argc, char *argv[]) {
     update_route(occ.data(), occ_t.data(), dim_x, dim_y, wire.pts, wire.num_pts, 1);
   }
 
-  for (int iter = 0; iter < SA_iters; iter++) {
-    // same stream as the OpenMP version
-    std::mt19937 rng(12345);
+  std::vector<int> assigned = assign_wires(wires, pid, nproc);
+
+  // skip wires with one round 
+  int active = 0;
+  for (const auto& wire : wires) {
+      if (num_routes(wire) > 1)
+          active++;
+  }
+
+  // Calculate how many batches are needed
+  int max_assigned = (active + nproc - 1) / nproc;
+  int rounds = (max_assigned + batch_size - 1) / batch_size;
+
+    // each wire in a batch sends: 
+    // which wire was updated (wire_id)
+    // which route was chosen (route_id)
+    // how many wires to update (since we don't update all of them every round)
+    int slot = 2 * batch_size + 1;
+    std::vector<int> send(slot);
+    std::vector<int> recv(slot * nproc);
+
+for (int iter = 0; iter < SA_iters; iter++) {
+    std::mt19937 rng(12345 + pid);
     std::uniform_real_distribution<double> dist(0.0, 1.0);
 
-    for (auto &wire : wires) {
-      int num = num_routes(wire);
-      if (num == 1)
-        continue;
+    for (int r = 0; r < rounds; r++) {
+        int count = 0;
+        int first = r * batch_size;
+        int last = std::min(first + batch_size, (int)assigned.size());
 
-      // remove this wire's current route, then choose a new one
-      update_route(occ.data(), occ_t.data(), dim_x, dim_y, wire.pts, wire.num_pts, -1);
+        for (int j = first; j < last; j++) {
+            int wire_id = assigned[j];
+            Wire &wire = wires[wire_id];
 
-      int best_idx = 0;
-      if (dist(rng) < SA_prob) {
-        best_idx = rng() % num;
-      } else {
-        Point candidate[MAX_PTS_PER_WIRE];
-        int candidate_n;
-        int best_cost = INT_MAX;
-        for (int idx = 0; idx < num; idx++) {
-          make_route(wire, idx, candidate, candidate_n);
-          int cost = route_cost(occ.data(), occ_t.data(), dim_x, dim_y, candidate, candidate_n);
-          if (cost < best_cost) {
-            best_cost = cost;
-            best_idx = idx;
-          }
+            int num = num_routes(wire);
+            update_route(occ.data(), occ_t.data(), dim_x, dim_y,
+                         wire.pts, wire.num_pts, -1);
+
+            int best_idx = 0;
+            if (dist(rng) < SA_prob) {
+                best_idx = rng() % num;
+            } else {
+                Point candidate[MAX_PTS_PER_WIRE];
+                int candidate_n;
+                int best_cost = INT_MAX;
+
+                for (int idx = 0; idx < num; idx++) {
+                    make_route(wire, idx, candidate, candidate_n);
+                    int cost = route_cost(
+                        occ.data(), occ_t.data(), dim_x, dim_y,
+                        candidate, candidate_n);
+
+                    if (cost < best_cost) {
+                        best_cost = cost;
+                        best_idx = idx;
+                    }
+                }
+            }
+
+            make_route(wire, best_idx, wire.pts, wire.num_pts);
+            update_route(occ.data(), occ_t.data(), dim_x, dim_y,
+                         wire.pts, wire.num_pts, 1);
+
+            send[2 * count + 1] = wire_id;
+            send[2 * count + 2] = best_idx;
+            count++;
         }
-      }
+        send[0] = count;
+        MPI_Allgather(
+            send.data(), slot, MPI_INT,
+            recv.data(), slot, MPI_INT,
+            MPI_COMM_WORLD
+        );
 
-      make_route(wire, best_idx, wire.pts, wire.num_pts);
-      update_route(occ.data(), occ_t.data(), dim_x, dim_y, wire.pts, wire.num_pts, 1);
+        for (int p = 0; p < nproc; p++) {
+            if (p == pid)
+                continue;
+
+            const int *msg = recv.data() + p * slot;
+
+            for (int k = 0; k < msg[0]; k++) {
+                int wire_id = msg[2 * k + 1];
+                int route_idx = msg[2 * k + 2];
+                Wire &other = wires[wire_id];
+                // Remove old route
+                update_route(occ.data(), occ_t.data(), dim_x, dim_y,
+                             other.pts, other.num_pts, -1);
+                make_route(other, route_idx, other.pts, other.num_pts);
+                update_route(occ.data(), occ_t.data(), dim_x, dim_y,
+                             other.pts, other.num_pts, 1);
+            }
+        }
     }
-  }
+}
 
   if (pid == 0) {
     const double compute_time = std::chrono::duration_cast<std::chrono::duration<double>>(std::chrono::steady_clock::now() - compute_start).count();
