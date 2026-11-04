@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <mpi.h>
+#include <queue>
 #include <unistd.h>
 
 void print_stats(const std::vector<std::vector<int>> &occupancy)
@@ -47,25 +48,45 @@ inline int num_routes(const Wire &w)
   return dx + dy + 2 * (dx - 1) * (dy - 1);
 }
 
+long long wire_score(const Wire &w) {
+    int dx = std::abs(w.end_x - w.start_x);
+    int dy = std::abs(w.end_y - w.start_y);
+
+    return (long long)num_routes(w) * (dx + dy + 1);
+}
 
 std::vector<int> assign_wires(const std::vector<Wire>& wires,
                               int pid, int nproc) {
-    std::vector<int> assigned;
-    int k = 0;
+    std::vector<std::pair<long long, int>> order;
 
     for (int w = 0; w < (int)wires.size(); w++) {
-        if (num_routes(wires[w]) == 1)
-            continue;
+        long long score = wire_score(wires[w]);
 
-        if (k % nproc == pid)
-            assigned.push_back(w);
-
-        k++;
+        if (num_routes(wires[w]) > 1)
+            order.push_back({score, w});
     }
 
-    return assigned;
-}
+    std::sort(order.rbegin(), order.rend());
 
+    using longas = std::pair<long long, int>;
+    std::priority_queue<longas, std::vector<longas>, std::greater<longas>> pq;
+
+    std::vector<std::vector<int>> assignments(nproc);
+
+    for (int p = 0; p < nproc; p++)
+        pq.push({0, p});
+
+    for (auto [score, w] : order) {
+        auto [load, rank] = pq.top();
+        pq.pop();
+
+        assignments[rank].push_back(w);
+
+        pq.push({load + score, rank});
+    }
+
+    return assignments[pid];
+}
 void make_route(const Wire &w, int idx, Point *pts, int &n)
 {
   int start_x = w.start_x;
@@ -378,18 +399,15 @@ int main(int argc, char *argv[]) {
     update_route(occ.data(), occ_t.data(), dim_x, dim_y, wire.pts, wire.num_pts, 1);
   }
 
-  std::vector<int> assigned = assign_wires(wires, pid, nproc);
+std::vector<int> assigned = assign_wires(wires, pid, nproc);
 
-  // skip wires with one round 
-  int active = 0;
-  for (const auto& wire : wires) {
-      if (num_routes(wire) > 1)
-          active++;
-  }
+int local_count = assigned.size();
+int max_assigned = 0;
 
-  // Calculate how many batches are needed
-  int max_assigned = (active + nproc - 1) / nproc;
-  int rounds = (max_assigned + batch_size - 1) / batch_size;
+MPI_Allreduce(&local_count, &max_assigned,
+              1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+
+int rounds = (max_assigned + batch_size - 1) / batch_size;
 
     // each wire in a batch sends: 
     // which wire was updated (wire_id)
