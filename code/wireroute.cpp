@@ -153,9 +153,37 @@ void make_route(const Wire &w, int idx, Point *pts, int &n)
 }
 // std::vector<std::vector<int>> &occupancy
 
-void update_route(int *occ, int *occ_t, int dim_x, int dim_y, const Point *pts,
-                  int n, int delta)
+const int TILE_SIZE = 16;
+
+bool cell_kept(const char *keep, int tiles_x, int x, int y)
 {
+  if (keep == nullptr)
+    return true;
+  return keep[(y / TILE_SIZE) * tiles_x + (x / TILE_SIZE)] != 0;
+}
+
+// mark every single tile the wire's bounding box intersects
+void mark_box_tiles(std::vector<char> &keep, int tiles_x, const Wire &w)
+{
+  for (int ty = std::min(w.start_y, w.end_y) / TILE_SIZE; ty <= std::max(w.start_y, w.end_y) / TILE_SIZE; ty++)
+    for (int tx = std::min(w.start_x, w.end_x) / TILE_SIZE; tx <= std::max(w.start_x, w.end_x) / TILE_SIZE; tx++)
+      keep[ty * tiles_x + tx] = 1;
+}
+
+// return true if rank saves any of the touched tiles: 
+bool box_touches_kept(const std::vector<char> &keep, int tiles_x, const Wire &w)
+{
+  for (int ty = std::min(w.start_y, w.end_y) / TILE_SIZE; ty <= std::max(w.start_y, w.end_y) / TILE_SIZE; ty++)
+    for (int tx = std::min(w.start_x, w.end_x) / TILE_SIZE; tx <= std::max(w.start_x, w.end_x) / TILE_SIZE; tx++)
+      if (keep[ty * tiles_x + tx])
+        return true;
+  return false;
+}
+
+void update_route(int *occ, int *occ_t, int dim_x, int dim_y, const Point *pts,
+                  int n, int delta, const char *keep = nullptr)
+{
+  int tiles_x = (dim_x + TILE_SIZE - 1) / TILE_SIZE;
   for (int s = 0; s < n - 1; s++)
   {
     int x = pts[s].x;
@@ -170,8 +198,11 @@ void update_route(int *occ, int *occ_t, int dim_x, int dim_y, const Point *pts,
     // every cell of this segment except its end point
     while (x != x_next || y != y_next)
     {
-      occ[y * dim_x + x] += delta;
-      occ_t[x * dim_y + y] += delta;
+      if (cell_kept(keep, tiles_x, x, y))
+      {
+        occ[y * dim_x + x] += delta;
+        occ_t[x * dim_y + y] += delta;
+      }
       x += x_step;
       y += y_step;
     }
@@ -179,8 +210,11 @@ void update_route(int *occ, int *occ_t, int dim_x, int dim_y, const Point *pts,
   // the final endpoint
   int x_final = pts[n - 1].x;
   int y_final = pts[n - 1].y;
-  occ[y_final * dim_x + x_final] += delta;
-  occ_t[x_final * dim_y + y_final] += delta;
+  if (cell_kept(keep, tiles_x, x_final, y_final))
+  {
+    occ[y_final * dim_x + x_final] += delta;
+    occ_t[x_final * dim_y + y_final] += delta;
+  }
 }
 
 int row_cost(const int *occ, int dim_x, int y, int xa, int xb)
@@ -396,10 +430,27 @@ int main(int argc, char *argv[]) {
     int dy = std::abs(wire.end_y - wire.start_y);
     int idx = (dx == 0 || dy == 0) ? 0 : dx - 1;
     make_route(wire, idx, wire.pts, wire.num_pts);
-    update_route(occ.data(), occ_t.data(), dim_x, dim_y, wire.pts, wire.num_pts, 1);
   }
 
 std::vector<int> assigned = assign_wires(wires, pid, nproc);
+
+int tiles_x = (dim_x + TILE_SIZE - 1) / TILE_SIZE;
+int tiles_y = (dim_y + TILE_SIZE - 1) / TILE_SIZE;
+std::vector<char> keep(tiles_x * tiles_y, 0);
+
+// markes the tiles for all the assigned wires 
+for (int w : assigned)
+  mark_box_tiles(keep, tiles_x, wires[w]);
+
+// we only update the tiles that we have copied over 
+std::vector<char> relevant(num_wires, 0);
+for (int w = 0; w < num_wires; w++)
+  relevant[w] = box_touches_kept(keep, tiles_x, wires[w]);
+
+for (int w = 0; w < num_wires; w++)
+  if (relevant[w])
+    update_route(occ.data(), occ_t.data(), dim_x, dim_y,
+                 wires[w].pts, wires[w].num_pts, 1, keep.data());
 
 int local_count = assigned.size();
 int max_assigned = 0;
@@ -480,12 +531,17 @@ for (int iter = 0; iter < SA_iters; iter++) {
                 int wire_id = msg[2 * k + 1];
                 int route_idx = msg[2 * k + 2];
                 Wire &other = wires[wire_id];
+                if (!relevant[wire_id]) {
+                    // rank 0 still needs every route for the output
+                    make_route(other, route_idx, other.pts, other.num_pts);
+                    continue;
+                }
                 // Remove old route
                 update_route(occ.data(), occ_t.data(), dim_x, dim_y,
-                             other.pts, other.num_pts, -1);
+                             other.pts, other.num_pts, -1, keep.data());
                 make_route(other, route_idx, other.pts, other.num_pts);
                 update_route(occ.data(), occ_t.data(), dim_x, dim_y,
-                             other.pts, other.num_pts, 1);
+                             other.pts, other.num_pts, 1, keep.data());
             }
         }
     }
@@ -497,6 +553,12 @@ for (int iter = 0; iter < SA_iters; iter++) {
   }
 
   if (pid == 0) {
+    // rank 0 only kept its own tiles, we need all the tiles
+    std::fill(occ.begin(), occ.end(), 0);
+    std::fill(occ_t.begin(), occ_t.end(), 0);
+    for (const Wire &wire : wires)
+      update_route(occ.data(), occ_t.data(), dim_x, dim_y, wire.pts, wire.num_pts, 1);
+
     occupancy.assign(dim_y, std::vector<int>(dim_x));
     for (int y = 0; y < dim_y; y++)
       for (int x = 0; x < dim_x; x++)
