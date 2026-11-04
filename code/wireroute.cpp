@@ -55,14 +55,26 @@ long long wire_score(const Wire &w) {
     return (long long)num_routes(w) * (dx + dy + 1);
 }
 
+std::vector<char> find_heavy(const std::vector<Wire> &wires, int nproc)
+{
+  long long total = 0;
+  for (const Wire &w : wires)
+    if (num_routes(w) > 1)
+      total += wire_score(w);
+  std::vector<char> heavy(wires.size(), 0);
+  for (int w = 0; w < (int)wires.size(); w++)
+    heavy[w] = nproc > 1 && num_routes(wires[w]) > 1 && wire_score(wires[w]) * nproc * 4 > total;
+  return heavy;
+}
+
 std::vector<int> assign_wires(const std::vector<Wire>& wires,
-                              int pid, int nproc) {
+                              int pid, int nproc, const std::vector<char> &heavy) {
     std::vector<std::pair<long long, int>> order;
 
     for (int w = 0; w < (int)wires.size(); w++) {
         long long score = wire_score(wires[w]);
 
-        if (num_routes(wires[w]) > 1)
+        if (num_routes(wires[w]) > 1 && !heavy[w])
             order.push_back({score, w});
     }
 
@@ -432,7 +444,8 @@ int main(int argc, char *argv[]) {
     make_route(wire, idx, wire.pts, wire.num_pts);
   }
 
-std::vector<int> assigned = assign_wires(wires, pid, nproc);
+std::vector<char> heavy = find_heavy(wires, nproc);
+std::vector<int> assigned = assign_wires(wires, pid, nproc, heavy);
 
 int tiles_x = (dim_x + TILE_SIZE - 1) / TILE_SIZE;
 int tiles_y = (dim_y + TILE_SIZE - 1) / TILE_SIZE;
@@ -441,6 +454,11 @@ std::vector<char> keep(tiles_x * tiles_y, 0);
 // markes the tiles for all the assigned wires 
 for (int w : assigned)
   mark_box_tiles(keep, tiles_x, wires[w]);
+
+// every rank routes the heavy wires, so every rank keeps their tiles
+for (int w = 0; w < num_wires; w++)
+  if (heavy[w])
+    mark_box_tiles(keep, tiles_x, wires[w]);
 
 // we only update the tiles that we have copied over 
 std::vector<char> relevant(num_wires, 0);
@@ -544,6 +562,36 @@ for (int iter = 0; iter < SA_iters; iter++) {
                              other.pts, other.num_pts, 1, keep.data());
             }
         }
+    }
+
+    // distribute routes of heavy wires via interleaved assignment
+    std::mt19937 shared_rng(785 + iter); // same seed for all ranks 
+    for (int w = 0; w < num_wires; w++) {
+        if (!heavy[w])
+            continue;
+        Wire &wire = wires[w];
+        int num = num_routes(wire);
+        update_route(occ.data(), occ_t.data(), dim_x, dim_y, wire.pts, wire.num_pts, -1);
+
+        int best_idx;
+        if (dist(shared_rng) < SA_prob) {
+            best_idx = shared_rng() % num;
+        } else {
+            struct { int cost, idx; } local = {INT_MAX, 0}, best;
+            Point candidate[MAX_PTS_PER_WIRE];
+            int candidate_n;
+            for (int idx = pid; idx < num; idx += nproc) {
+                make_route(wire, idx, candidate, candidate_n);
+                int cost = route_cost(occ.data(), occ_t.data(), dim_x, dim_y, candidate, candidate_n);
+                if (cost < local.cost)
+                    local = {cost, idx};
+            }
+            MPI_Allreduce(&local, &best, 1, MPI_2INT, MPI_MINLOC, MPI_COMM_WORLD);
+            best_idx = best.idx;
+        }
+
+        make_route(wire, best_idx, wire.pts, wire.num_pts);
+        update_route(occ.data(), occ_t.data(), dim_x, dim_y, wire.pts, wire.num_pts, 1);
     }
 }
 
