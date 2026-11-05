@@ -52,7 +52,7 @@ long long wire_score(const Wire &w) {
     int dx = std::abs(w.end_x - w.start_x);
     int dy = std::abs(w.end_y - w.start_y);
 
-    return (long long)num_routes(w) * (dx + dy + 1);
+    return (long long)num_routes(w) * (dx + dy + 1 + 800);
 }
 
 std::vector<char> find_heavy(const std::vector<Wire> &wires, int nproc)
@@ -431,6 +431,7 @@ int main(int argc, char *argv[]) {
     std::cout << "Initialization time (sec): " << std::fixed << std::setprecision(10) << init_time << '\n';
   }
 
+  MPI_Barrier(MPI_COMM_WORLD);
   const auto compute_start = std::chrono::steady_clock::now();
 
   // Simple OpenMP to MPI conversion
